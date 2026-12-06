@@ -1,0 +1,362 @@
+import 'dart:async';
+import 'dart:convert';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:txt_editor/controllers/editor_controller.dart';
+import 'package:txt_editor/models/editor_settings.dart';
+import 'package:txt_editor/models/recent_file.dart';
+import 'package:txt_editor/models/text_document.dart';
+import 'package:txt_editor/services/draft_repository.dart';
+import 'package:txt_editor/services/platform_bridge.dart';
+import 'package:txt_editor/services/settings_repository.dart';
+
+class _InMemorySettingsStore implements SettingsStore {
+  EditorSettings settings = const EditorSettings();
+  List<RecentFile> recents = const [];
+
+  @override
+  Future<List<RecentFile>> loadRecentFiles() async => recents;
+
+  @override
+  Future<EditorSettings> loadSettings() async => settings;
+
+  @override
+  Future<void> saveRecentFiles(List<RecentFile> files) async {
+    recents = files;
+  }
+
+  @override
+  Future<void> saveSettings(EditorSettings next) async {
+    settings = next;
+  }
+}
+
+class _InMemoryDraftStore implements DraftStore {
+  RecoveredDraft? draft;
+  int clearCalls = 0;
+
+  @override
+  Future<void> clearDraft() async {
+    clearCalls++;
+    draft = null;
+  }
+
+  @override
+  Future<RecoveredDraft?> loadDraft() async => draft;
+
+  @override
+  Future<void> saveDraft(TextDocument document, String text) async {
+    draft = RecoveredDraft(
+      title: document.title,
+      uri: document.uri,
+      text: text,
+      encoding: document.encoding,
+      lineEnding: document.lineEnding,
+      isWritable: document.isWritable,
+      savedAt: DateTime.now(),
+    );
+  }
+}
+
+class _FakePlatformBridge implements PlatformBridge {
+  PlatformFilePayload? nextOpenPayload;
+  IncomingIntentPayload? initialIntent;
+  final StreamController<IncomingIntentPayload> intentController =
+      StreamController<IncomingIntentPayload>.broadcast();
+  final Map<String, Uint8List> savedFiles = {};
+  final Map<String, PlatformFilePayload> readableFiles = {};
+  String? lastCreatedName;
+  bool keepScreenOn = false;
+
+  @override
+  Future<PlatformFilePayload?> openDocument() async => nextOpenPayload;
+
+  @override
+  Future<PlatformSaveResult?> createDocument(
+    String suggestedName,
+    Uint8List bytes,
+  ) async {
+    lastCreatedName = suggestedName;
+    final uri = 'content://docs/$suggestedName';
+    savedFiles[uri] = bytes;
+    return PlatformSaveResult(
+      uri: uri,
+      name: suggestedName,
+      size: bytes.length,
+    );
+  }
+
+  @override
+  Future<PlatformSaveResult> saveDocument(String uri, Uint8List bytes) async {
+    savedFiles[uri] = bytes;
+    return PlatformSaveResult(
+      uri: uri,
+      name: uri.split('/').last,
+      size: bytes.length,
+    );
+  }
+
+  @override
+  Future<PlatformFilePayload> readDocument(String uri) async {
+    final payload = readableFiles[uri];
+    if (payload == null) {
+      throw const PlatformBridgeException('NOT_FOUND', 'File missing');
+    }
+    return payload;
+  }
+
+  @override
+  Future<String> decodeBytes(
+    Uint8List bytes,
+    String charset, {
+    bool reportErrors = false,
+  }) async {
+    if (charset == 'GB18030' &&
+        bytes.length == 4 &&
+        bytes[0] == 0xD6 &&
+        bytes[1] == 0xD0) {
+      return '中文';
+    }
+    return utf8.decode(bytes, allowMalformed: !reportErrors);
+  }
+
+  @override
+  Future<Uint8List> encodeText(
+    String text,
+    String charset, {
+    bool reportErrors = false,
+  }) async {
+    return Uint8List.fromList(utf8.encode(text));
+  }
+
+  @override
+  Future<IncomingIntentPayload?> getInitialIntent() async => initialIntent;
+
+  @override
+  Stream<IncomingIntentPayload> get intentStream => intentController.stream;
+
+  @override
+  Future<void> setKeepScreenOn(bool enabled) async {
+    keepScreenOn = enabled;
+  }
+
+  @override
+  Future<void> shareFile(String fileName, Uint8List bytes) async {}
+
+  @override
+  Future<void> shareText(String text, {String? subject}) async {}
+
+  @override
+  Future<void> deleteAppFile(String name) async {}
+
+  @override
+  Future<String?> readAppFile(String name) async => null;
+
+  @override
+  Future<void> writeAppFile(String name, String content) async {}
+}
+
+void main() {
+  group('EditorController', () {
+    late _FakePlatformBridge bridge;
+    late _InMemorySettingsStore settingsStore;
+    late _InMemoryDraftStore draftStore;
+    late EditorController controller;
+
+    setUp(() {
+      bridge = _FakePlatformBridge();
+      settingsStore = _InMemorySettingsStore();
+      draftStore = _InMemoryDraftStore();
+      controller = EditorController(
+        platformBridge: bridge,
+        settingsStore: settingsStore,
+        draftStore: draftStore,
+      );
+    });
+
+    tearDown(() {
+      controller.dispose();
+      bridge.intentController.close();
+    });
+
+    test('opens SAF file, preserves CRLF on save, and updates recent files', () async {
+      bridge.nextOpenPayload = PlatformFilePayload(
+        uri: 'content://docs/notes.txt',
+        name: 'notes.txt',
+        size: 12,
+        isWritable: true,
+        bytes: Uint8List.fromList(utf8.encode('hello\r\nworld')),
+      );
+
+      await controller.initialize();
+      await controller.openDocumentFromPicker();
+
+      expect(controller.document.title, 'notes.txt');
+      expect(controller.document.lineEnding, LineEnding.crlf);
+      expect(controller.textController.text, 'hello\nworld');
+      expect(controller.document.isDirty, isFalse);
+      expect(controller.recentFiles.length, 1);
+
+      controller.textController.value = const TextEditingValue(
+        text: 'hello\nflutter',
+        selection: TextSelection.collapsed(offset: 13),
+      );
+      expect(controller.document.isDirty, isTrue);
+
+      final saved = await controller.saveDocument();
+      expect(saved, isTrue);
+      expect(controller.document.isDirty, isFalse);
+      expect(
+        utf8.decode(bridge.savedFiles['content://docs/notes.txt']!),
+        'hello\r\nflutter',
+      );
+    });
+
+    test('read-only external file falls back to Save As on save', () async {
+      bridge.initialIntent = IncomingIntentPayload(
+        kind: IncomingIntentKind.file,
+        file: PlatformFilePayload(
+          uri: 'content://wechat/readme.txt',
+          name: 'readme.txt',
+          size: 5,
+          isWritable: false,
+          bytes: Uint8List.fromList(utf8.encode('hello')),
+        ),
+      );
+
+      await controller.initialize();
+      expect(controller.document.isReadOnlyFile, isTrue);
+      expect(controller.textController.text, 'hello');
+
+      await controller.saveDocument();
+      expect(bridge.lastCreatedName, 'readme.txt');
+      expect(controller.document.uri, 'content://docs/readme.txt');
+      expect(controller.document.isReadOnlyFile, isFalse);
+    });
+
+    test('restores untitled draft automatically on startup', () async {
+      draftStore.draft = RecoveredDraft(
+        title: '临时笔记.txt',
+        text: '未保存的一段文字',
+        encoding: TextEncoding.utf8,
+        lineEnding: LineEnding.lf,
+        isWritable: true,
+        savedAt: DateTime.now(),
+      );
+
+      await controller.initialize();
+      expect(controller.document.title, '临时笔记.txt');
+      expect(controller.textController.text, '未保存的一段文字');
+      expect(controller.document.isDirty, isTrue);
+    });
+
+    test('holds backed-file recovery draft for user decision', () async {
+      draftStore.draft = RecoveredDraft(
+        title: 'novel.txt',
+        uri: 'content://docs/novel.txt',
+        text: '修改后的章节',
+        encoding: TextEncoding.utf8,
+        lineEnding: LineEnding.lf,
+        isWritable: true,
+        savedAt: DateTime.now(),
+      );
+
+      await controller.initialize();
+      expect(controller.pendingRecoveryDraft, isNotNull);
+
+      await controller.acceptPendingRecoveryDraft();
+      expect(controller.pendingRecoveryDraft, isNull);
+      expect(controller.textController.text, '修改后的章节');
+      expect(controller.document.uri, 'content://docs/novel.txt');
+    });
+
+    test('supports quick pair wrapping, indent/outdent, and undo/redo', () async {
+      await controller.initialize();
+      controller.textController.value = const TextEditingValue(
+        text: '重要提示',
+        selection: TextSelection(baseOffset: 0, extentOffset: 4),
+      );
+
+      controller.wrapOrInsertPair('“', '”');
+      expect(controller.textController.text, '“重要提示”');
+
+      controller.undo();
+      expect(controller.textController.text, '重要提示');
+
+      controller.redo();
+      expect(controller.textController.text, '“重要提示”');
+
+      controller.textController.value = const TextEditingValue(
+        text: 'line1\nline2',
+        selection: TextSelection(baseOffset: 0, extentOffset: 11),
+      );
+      controller.insertIndent();
+      expect(controller.textController.text, '  line1\n  line2');
+
+      controller.outdentLines();
+      expect(controller.textController.text, 'line1\nline2');
+    });
+
+    test('supports find, next/prev, replace current, and replace all', () async {
+      await controller.initialize();
+      controller.textController.value = const TextEditingValue(
+        text: 'apple banana apple cherry apple',
+        selection: TextSelection.collapsed(offset: 0),
+      );
+
+      controller.setFindPanelVisible(true);
+      controller.updateSearchQuery('apple');
+      expect(controller.searchMatches.length, 3);
+      expect(controller.activeMatchIndex, 0);
+
+      controller.nextMatch();
+      expect(controller.activeMatchIndex, 1);
+
+      controller.updateReplaceQuery('pear');
+      controller.replaceCurrentMatch();
+      expect(controller.textController.text, 'apple banana pear cherry apple');
+      expect(controller.searchMatches.length, 2);
+
+      final replaced = controller.replaceAllMatches();
+      expect(replaced, 2);
+      expect(controller.textController.text, 'pear banana pear cherry pear');
+      expect(controller.searchMatches, isEmpty);
+    });
+
+    test('reopenWithEncoding re-decodes rawBytes cleanly', () async {
+      bridge.nextOpenPayload = PlatformFilePayload(
+        uri: 'content://docs/gbk.txt',
+        name: 'gbk.txt',
+        size: 4,
+        isWritable: true,
+        bytes: Uint8List.fromList([0xD6, 0xD0, 0xCE, 0xC4]),
+      );
+
+      await controller.initialize();
+      await controller.openDocumentFromPicker();
+      expect(controller.document.encoding, TextEncoding.gb18030);
+      expect(controller.textController.text, '中文');
+
+      // Re-decode explicitly as Latin-1 and back to GB18030
+      await controller.reopenWithEncoding(TextEncoding.latin1);
+      expect(controller.document.encoding, TextEncoding.latin1);
+      expect(controller.textController.text, isNot('中文'));
+
+      await controller.reopenWithEncoding(TextEncoding.gb18030);
+      expect(controller.textController.text, '中文');
+    });
+
+    test('toggles read mode and updates keepScreenOn flag', () async {
+      await controller.initialize();
+      expect(controller.isReadMode, isFalse);
+
+      controller.toggleReadMode();
+      expect(controller.isReadMode, isTrue);
+      expect(bridge.keepScreenOn, isTrue);
+
+      controller.toggleReadMode();
+      expect(controller.isReadMode, isFalse);
+      expect(bridge.keepScreenOn, isFalse);
+    });
+  });
+}
