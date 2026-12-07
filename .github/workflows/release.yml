@@ -1,0 +1,163 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.1.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.6'
+          channel: 'stable'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze code
+        run: flutter analyze
+
+      - name: Run tests
+        run: flutter test
+
+      - name: Build Windows Release
+        run: flutter build windows --release
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          $stage = "dist\txt-editor-$tag-windows-x64"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item -Path "build\windows\x64\runner\Release\*" -Destination $stage -Recurse -Force
+          Compress-Archive -Path $stage -DestinationPath "dist\txt-editor-$tag-windows-x64.zip" -CompressionLevel Optimal -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: dist/txt-editor-*.zip
+
+  build-android:
+    name: Build Android Release APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.6'
+          channel: 'stable'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Android APK Release
+        run: flutter build apk --release
+
+      - name: Stage Android APK
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/txt-editor-${RELEASE_TAG}-android.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: dist/txt-editor-*.apk
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-android]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: release-assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-release
+          path: release-assets
+
+      - name: Generate SHA-256 checksums and release notes
+        shell: bash
+        run: |
+          TAG="${RELEASE_TAG}"
+          ZIP_NAME="txt-editor-${TAG}-windows-x64.zip"
+          APK_NAME="txt-editor-${TAG}-android.apk"
+
+          (cd release-assets && sha256sum "$ZIP_NAME" "$APK_NAME" > SHA256SUMS.txt)
+
+          ZIP_SHA=$(awk '{print $1}' release-assets/SHA256SUMS.txt | sed -n '1p')
+          APK_SHA=$(awk '{print $1}' release-assets/SHA256SUMS.txt | sed -n '2p')
+
+          cat <<'EOF' > release_notes.md
+          ## __TAG__ 更新内容
+
+          ### 新特性与重点修复
+          - **Windows PC 原生桌面支持**：新增 Win32 原生窗口与桌面通道（文件打开/保存对话框、拖拽 `.txt` 打开、资源管理器定位、自定义无边框标题栏与窗口控制、快捷菜单与快捷键）。
+          - **极简 UI 重设计（Notion × Linear 风格）**：全新双端自定义交互组件库（hover / press / active 态按钮、分段控件、主题卡片与弹窗框架），支持跟随系统与 4 套护眼配色主题。
+          - **桌面字体与细节打磨**：Windows 端采用小米 **MiSans**（带微软雅黑与鸿蒙字体回退）并规整整数像素字号；优化标题栏控件贴右对齐以及查找输入框内匹配计数徽章的垂直居中表现。
+          - **TXT 小说工具**：内置一键排版（小说阅读 / 紧凑小说 / 修复硬断行 / 顶格空行纯文本预设）及基于 OpenCC 的繁体一键转简体（支持通用、台湾与香港用词，后台 Isolate 异步转换与一键撤销）。
+          - **双端自适应品牌图标**：同步更新 Windows `.ico` 图标与 Android 自适应启动图标。
+
+          ### 发布附件与 SHA-256 校验
+          - Windows x64 便携包：`__ZIP_NAME__`
+            - SHA-256：`__ZIP_SHA__`
+          - Android 安装包：`__APK_NAME__`
+            - SHA-256：`__APK_SHA__`
+          - 校验清单：`SHA256SUMS.txt`
+          EOF
+
+          sed -i \
+            -e "s|__TAG__|${TAG}|g" \
+            -e "s|__ZIP_NAME__|${ZIP_NAME}|g" \
+            -e "s|__ZIP_SHA__|${ZIP_SHA}|g" \
+            -e "s|__APK_NAME__|${APK_NAME}|g" \
+            -e "s|__APK_SHA__|${APK_SHA}|g" \
+            release_notes.md
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${RELEASE_TAG}"
+          gh release create "$TAG" \
+            "release-assets/txt-editor-${TAG}-windows-x64.zip" \
+            "release-assets/txt-editor-${TAG}-android.apk" \
+            "release-assets/SHA256SUMS.txt" \
+            --repo "${{ github.repository }}" \
+            --title "$TAG" \
+            --notes-file release_notes.md

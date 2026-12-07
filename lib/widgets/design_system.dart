@@ -1661,6 +1661,7 @@ class AppInputField extends StatelessWidget {
       autofocus: autofocus,
       keyboardType: keyboardType,
       textInputAction: textInputAction,
+      textAlignVertical: TextAlignVertical.center,
       onChanged: onChanged,
       onSubmitted: onSubmitted,
       style: TextStyle(fontSize: compact ? 13 : 14, color: palette.textPrimary),
@@ -1677,7 +1678,13 @@ class AppInputField extends StatelessWidget {
             : null,
         prefixIconConstraints:
             const BoxConstraints(minWidth: 34, minHeight: 32),
-        suffixIcon: suffix,
+        suffixIcon: suffix != null
+            ? Center(
+                widthFactor: 1.0,
+                heightFactor: 1.0,
+                child: suffix,
+              )
+            : null,
         suffixIconConstraints:
             const BoxConstraints(minWidth: 30, minHeight: 30),
         contentPadding: EdgeInsets.symmetric(

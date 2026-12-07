@@ -18,6 +18,7 @@ import 'package:txt_editor/widgets/design_system.dart';
 import 'package:txt_editor/widgets/desktop_title_bar.dart';
 import 'package:txt_editor/widgets/desktop_toolbar.dart';
 import 'package:txt_editor/widgets/dialogs.dart';
+import 'package:txt_editor/widgets/find_replace_bar.dart';
 import 'package:txt_editor/widgets/workspace_sidebar.dart';
 
 class _WidgetTestSettingsStore implements SettingsStore {
@@ -884,6 +885,57 @@ void main() {
       await pumpAtSize(const Size(1440, 860), expectCentered: true);
       await pumpAtSize(const Size(720, 600), expectCentered: true);
       await pumpAtSize(const Size(540, 600), expectCentered: false);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+
+  testWidgets(
+    'FindReplaceBar match count badge stays compact and vertically centered inside find input',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1440, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final controller = createController();
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(TxtEditorApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byType(TextField).first,
+        'MiSans 第一行\nMiSans 第二行',
+      );
+      await tester.pumpAndSettle();
+
+      controller.setFindPanelVisible(true, expandReplace: true);
+      await tester.pumpAndSettle();
+
+      final findInput = find
+          .descendant(
+            of: find.byType(FindReplaceBar),
+            matching: find.byType(TextField),
+          )
+          .first;
+      await tester.enterText(findInput, 'MiSans');
+      await tester.pumpAndSettle();
+
+      final badgeFinder = find.byKey(const ValueKey('find_match_count_badge'));
+      expect(badgeFinder, findsOneWidget);
+      final countTextFinder = find.descendant(
+        of: badgeFinder,
+        matching: find.text('1/2'),
+      );
+      expect(countTextFinder, findsOneWidget);
+
+      final inputRect = tester.getRect(findInput);
+      final badgeRect = tester.getRect(badgeFinder);
+      final textRect = tester.getRect(countTextFinder);
+
+      expect(badgeRect.height, lessThan(inputRect.height - 6.0));
+      expect((badgeRect.center.dy - inputRect.center.dy).abs(), lessThanOrEqualTo(1.5));
+      expect((textRect.center.dy - badgeRect.center.dy).abs(), lessThanOrEqualTo(1.0));
+      expect(tester.takeException(), isNull);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.windows),
   );

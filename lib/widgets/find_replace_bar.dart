@@ -141,11 +141,12 @@ class _FindReplaceBarState extends State<FindReplaceBar> {
                         suffix: countText.isEmpty
                             ? null
                             : Padding(
-                                padding: const EdgeInsets.only(right: 8),
+                                padding: const EdgeInsets.only(right: 6),
                                 child: Container(
+                                  key: const ValueKey('find_match_count_badge'),
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 6,
-                                    vertical: 2,
+                                    vertical: 3,
                                   ),
                                   decoration: BoxDecoration(
                                     color: matches.isEmpty
@@ -157,6 +158,9 @@ class _FindReplaceBarState extends State<FindReplaceBar> {
                                     countText,
                                     style: TextStyle(
                                       fontSize: 11,
+                                      height: 1.2,
+                                      leadingDistribution:
+                                          TextLeadingDistribution.even,
                                       fontWeight: FontWeight.w600,
                                       color: matches.isEmpty
                                           ? palette.danger
