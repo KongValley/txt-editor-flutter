@@ -1,14 +1,19 @@
 import 'dart:async';
+import 'dart:isolate';
 import 'package:flutter/material.dart';
 import '../models/editor_settings.dart';
+import '../models/format_options.dart';
 import '../models/recent_file.dart';
 import '../models/search_models.dart';
 import '../models/text_document.dart';
+import '../services/chinese_converter_service.dart';
 import '../services/draft_repository.dart';
 import '../services/platform_bridge.dart';
+import '../services/platform_bridge_factory.dart';
 import '../services/settings_repository.dart';
 import '../services/text_analysis_service.dart';
 import '../services/text_codec_service.dart';
+import '../services/text_formatter_service.dart';
 import '../services/undo_history.dart';
 
 class SearchHighlightTextController extends TextEditingController {
@@ -86,20 +91,30 @@ class EditorNotification {
   const EditorNotification({
     required this.message,
     this.isError = false,
+    this.actionLabel,
+    this.onAction,
   });
 
   final String message;
   final bool isError;
+  final String? actionLabel;
+  final VoidCallback? onAction;
 }
 
 class EditorController extends ChangeNotifier {
   EditorController({
+    List<String> initialArgs = const [],
     PlatformBridge? platformBridge,
     TextCodecService? codecService,
     SettingsStore? settingsStore,
     DraftStore? draftStore,
-  })  : _platformBridge = platformBridge ?? AndroidPlatformBridge(),
-        _settingsStore = settingsStore ?? SharedPrefsSettingsStore() {
+    ChineseConverterService? chineseConverterService,
+  })  : _platformBridge = platformBridge ??
+            createDefaultPlatformBridge(initialArgs: initialArgs),
+        _settingsStore = settingsStore ?? SharedPrefsSettingsStore(),
+        _ownsChineseConverter = chineseConverterService == null,
+        _chineseConverterService =
+            chineseConverterService ?? OpenCCChineseConverterService() {
     _codecService = codecService ?? TextCodecService(_platformBridge);
     _draftStore = draftStore ?? PlatformDraftStore(_platformBridge);
     textController.addListener(_onTextControllerChanged);
@@ -110,6 +125,8 @@ class EditorController extends ChangeNotifier {
   late final TextCodecService _codecService;
   final SettingsStore _settingsStore;
   late final DraftStore _draftStore;
+  final bool _ownsChineseConverter;
+  final ChineseConverterService _chineseConverterService;
 
   final SearchHighlightTextController textController =
       SearchHighlightTextController();
@@ -123,8 +140,10 @@ class EditorController extends ChangeNotifier {
   bool _isLoading = false;
   bool _isReadMode = false;
   bool _isFindPanelVisible = false;
+  bool _isReplaceExpanded = false;
   bool _isUpdatingProgrammatically = false;
   bool _isDisposed = false;
+  int _documentMutationVersion = 0;
 
   TextEditingValue _lastKnownValue = TextEditingValue.empty;
   CursorPosition _cursorPosition = const CursorPosition(line: 1, column: 1);
@@ -156,6 +175,9 @@ class EditorController extends ChangeNotifier {
   bool get isLoading => _isLoading;
   bool get isReadMode => _isReadMode;
   bool get isFindPanelVisible => _isFindPanelVisible;
+  bool get isReplaceExpanded => _isReplaceExpanded;
+  bool get supportsRevealInFolder => _platformBridge.supportsRevealInFolder;
+  bool get supportsFileShare => _platformBridge.supportsFileShare;
   bool get canUndo => _undoHistory.canUndo;
   bool get canRedo => _undoHistory.canRedo;
   CursorPosition get cursorPosition => _cursorPosition;
@@ -179,17 +201,21 @@ class EditorController extends ChangeNotifier {
 
     try {
       _settings = await _settingsStore.loadSettings();
+      if (_isDisposed) return;
       _recentFiles = await _settingsStore.loadRecentFiles();
+      if (_isDisposed) return;
 
       _intentSubscription ??= _platformBridge.intentStream.listen(
         _handleLiveExternalIntent,
       );
 
       final initialIntent = await _platformBridge.getInitialIntent();
+      if (_isDisposed) return;
       if (initialIntent != null) {
         await _applyIncomingIntent(initialIntent);
       } else if (_settings.autoSaveDraft) {
         final draft = await _draftStore.loadDraft();
+        if (_isDisposed) return;
         if (draft != null) {
           if (draft.uri == null && draft.text.isNotEmpty) {
             _restoreDraftIntoEditor(draft);
@@ -208,20 +234,22 @@ class EditorController extends ChangeNotifier {
 
   Future<void> acceptPendingRecoveryDraft() async {
     final draft = _pendingRecoveryDraft;
-    if (draft == null) return;
+    if (draft == null || _isDisposed) return;
     _pendingRecoveryDraft = null;
     _restoreDraftIntoEditor(draft);
     _emitNotice('已恢复未保存修改');
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> discardPendingRecoveryDraft() async {
     _pendingRecoveryDraft = null;
     await _draftStore.clearDraft();
-    notifyListeners();
+    if (_isDisposed) return;
+    _safeNotify();
   }
 
   void _restoreDraftIntoEditor(RecoveredDraft draft) {
+    _documentMutationVersion++;
     _undoHistory.clear();
     _setControllerValueProgrammatically(
       TextEditingValue(
@@ -241,9 +269,10 @@ class EditorController extends ChangeNotifier {
   }
 
   Future<void> _handleLiveExternalIntent(IncomingIntentPayload payload) async {
+    if (_isDisposed) return;
     if (_document.isDirty) {
       _pendingExternalIntent = payload;
-      notifyListeners();
+      _safeNotify();
       return;
     }
     await _applyIncomingIntent(payload);
@@ -252,7 +281,7 @@ class EditorController extends ChangeNotifier {
   Future<void> resolvePendingExternalIntent({required bool accept}) async {
     final intent = _pendingExternalIntent;
     _pendingExternalIntent = null;
-    notifyListeners();
+    _safeNotify();
     if (accept && intent != null) {
       await _applyIncomingIntent(intent);
     }
@@ -288,6 +317,7 @@ class EditorController extends ChangeNotifier {
   }
 
   void newBlankDocument() {
+    _documentMutationVersion++;
     _autosaveDebounce?.cancel();
     _searchDebounce?.cancel();
     _undoHistory.clear();
@@ -298,15 +328,16 @@ class EditorController extends ChangeNotifier {
     _recomputeMetrics();
     _clearSearchMatches();
     unawaited(_draftStore.clearDraft());
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> openDocumentFromPicker() async {
+    if (_isDisposed) return;
     _isLoading = true;
-    notifyListeners();
+    _safeNotify();
     try {
       final payload = await _platformBridge.openDocument();
-      if (payload == null) return;
+      if (_isDisposed || payload == null) return;
       await _loadPayloadIntoEditor(payload);
     } on PlatformBridgeException catch (e) {
       _emitNotice(e.message, isError: true);
@@ -317,10 +348,12 @@ class EditorController extends ChangeNotifier {
   }
 
   Future<void> openRecentFile(RecentFile recent) async {
+    if (_isDisposed) return;
     _isLoading = true;
-    notifyListeners();
+    _safeNotify();
     try {
       final payload = await _platformBridge.readDocument(recent.uri);
+      if (_isDisposed) return;
       await _loadPayloadIntoEditor(
         payload,
         preferredEncoding: recent.encoding,
@@ -336,13 +369,15 @@ class EditorController extends ChangeNotifier {
   Future<void> removeRecentFile(String uri) async {
     _recentFiles = _recentFiles.where((item) => item.uri != uri).toList();
     await _settingsStore.saveRecentFiles(_recentFiles);
-    notifyListeners();
+    if (_isDisposed) return;
+    _safeNotify();
   }
 
   Future<void> clearRecentFiles() async {
     _recentFiles = const [];
     await _settingsStore.saveRecentFiles(_recentFiles);
-    notifyListeners();
+    if (_isDisposed) return;
+    _safeNotify();
   }
 
   Future<void> _loadPayloadIntoEditor(
@@ -355,7 +390,9 @@ class EditorController extends ChangeNotifier {
             preferredEncoding,
           )
         : await _codecService.detectAndDecode(payload.bytes);
+    if (_isDisposed) return;
 
+    _documentMutationVersion++;
     _autosaveDebounce?.cancel();
     _undoHistory.clear();
 
@@ -380,7 +417,9 @@ class EditorController extends ChangeNotifier {
     _recomputeMetrics();
     _refreshSearchMatches();
     await _draftStore.clearDraft();
+    if (_isDisposed) return;
     await _recordRecentFile(_document);
+    if (_isDisposed) return;
 
     if (!payload.isWritable) {
       _emitNotice('已以只读方式打开（编辑后请使用「另存为」）');
@@ -390,28 +429,37 @@ class EditorController extends ChangeNotifier {
   }
 
   Future<bool> saveDocument() async {
+    if (_isDisposed) return false;
     if (!_document.hasBackingFile || _document.isReadOnlyFile) {
       return saveDocumentAs();
     }
 
+    final expectedVersion = _documentMutationVersion;
     _isLoading = true;
-    notifyListeners();
+    _safeNotify();
     try {
       final bytes = await _codecService.encodeText(
         textController.text,
         _document.encoding,
         _document.lineEnding,
       );
+      if (_isDisposed) return false;
       final saved = await _platformBridge.saveDocument(_document.uri!, bytes);
+      if (_isDisposed) return false;
+      final editedWhileSaving = _documentMutationVersion != expectedVersion;
       _document = _document.copyWith(
         title: saved.name.isNotEmpty ? saved.name : _document.title,
-        isDirty: false,
+        isDirty: editedWhileSaving,
         rawBytes: bytes,
         fileSizeBytes: bytes.length,
         lastSavedAt: DateTime.now(),
       );
-      await _draftStore.clearDraft();
+      if (!editedWhileSaving) {
+        await _draftStore.clearDraft();
+        if (_isDisposed) return false;
+      }
       await _recordRecentFile(_document);
+      if (_isDisposed) return false;
       _emitNotice('已保存 ${_document.title}');
       return true;
     } on PlatformBridgeException catch (e) {
@@ -428,33 +476,41 @@ class EditorController extends ChangeNotifier {
   }
 
   Future<bool> saveDocumentAs({String? suggestedName}) async {
+    if (_isDisposed) return false;
     final baseName = (suggestedName ?? _document.title).trim();
     final finalName = baseName.isEmpty
         ? '未命名.txt'
         : (baseName.contains('.') ? baseName : '$baseName.txt');
 
+    final expectedVersion = _documentMutationVersion;
     _isLoading = true;
-    notifyListeners();
+    _safeNotify();
     try {
       final bytes = await _codecService.encodeText(
         textController.text,
         _document.encoding,
         _document.lineEnding,
       );
+      if (_isDisposed) return false;
       final created = await _platformBridge.createDocument(finalName, bytes);
-      if (created == null) return false;
+      if (_isDisposed || created == null) return false;
 
+      final editedWhileSaving = _documentMutationVersion != expectedVersion;
       _document = _document.copyWith(
         title: created.name.isNotEmpty ? created.name : finalName,
         uri: created.uri,
         isWritable: true,
-        isDirty: false,
+        isDirty: editedWhileSaving,
         rawBytes: bytes,
         fileSizeBytes: bytes.length,
         lastSavedAt: DateTime.now(),
       );
-      await _draftStore.clearDraft();
+      if (!editedWhileSaving) {
+        await _draftStore.clearDraft();
+        if (_isDisposed) return false;
+      }
       await _recordRecentFile(_document);
+      if (_isDisposed) return false;
       _emitNotice('已保存为 ${_document.title}');
       return true;
     } on PlatformBridgeException catch (e) {
@@ -467,17 +523,22 @@ class EditorController extends ChangeNotifier {
   }
 
   Future<void> reopenWithEncoding(TextEncoding encoding) async {
+    if (_isDisposed) return;
     final rawBytes = _document.rawBytes;
     if (rawBytes == null) {
       _document = _document.copyWith(encoding: encoding);
-      notifyListeners();
+      _safeNotify();
       return;
     }
 
+    final expectedVersion = _documentMutationVersion;
     final decoded = await _codecService.decodeBytesWithEncoding(
       rawBytes,
       encoding,
     );
+    if (_isDisposed || _documentMutationVersion != expectedVersion) return;
+
+    _documentMutationVersion++;
     _undoHistory.clear();
     _document = _document.copyWith(
       encoding: decoded.encoding,
@@ -494,8 +555,9 @@ class EditorController extends ChangeNotifier {
     _refreshSearchMatches();
     unawaited(_draftStore.clearDraft());
     await _recordRecentFile(_document);
+    if (_isDisposed) return;
     _emitNotice('已使用 ${encoding.label} 重新解码');
-    notifyListeners();
+    _safeNotify();
   }
 
   void convertEncoding(TextEncoding encoding) {
@@ -534,8 +596,24 @@ class EditorController extends ChangeNotifier {
         textController.text,
         subject: _document.title,
       );
+      final feedback = _platformBridge.shareTextFeedback;
+      if (feedback != null) {
+        _emitNotice(feedback);
+      }
     } on PlatformBridgeException catch (e) {
       _emitNotice(e.message, isError: true);
+    }
+  }
+
+  Future<void> revealInFolder() async {
+    final uri = _document.uri;
+    if (uri == null || uri.isEmpty) {
+      _emitNotice('请先保存文件后查看所在文件夹');
+      return;
+    }
+    final opened = await _platformBridge.revealFile(uri);
+    if (!opened) {
+      _emitNotice('无法打开文件所在文件夹', isError: true);
     }
   }
 
@@ -564,12 +642,20 @@ class EditorController extends ChangeNotifier {
   }
 
   Future<void> updateSettings(EditorSettings nextSettings) async {
+    if (_isDisposed) return;
     _settings = nextSettings;
     await _settingsStore.saveSettings(nextSettings);
+    if (_isDisposed) return;
     await _platformBridge.setKeepScreenOn(
       _isReadMode && nextSettings.keepScreenOnInReadMode,
     );
-    notifyListeners();
+    _safeNotify();
+  }
+
+  Future<void> adjustFontSize(double delta) async {
+    final nextSize = (_settings.fontSize + delta).clamp(12.0, 28.0);
+    if (nextSize == _settings.fontSize) return;
+    await updateSettings(_settings.copyWith(fontSize: nextSize));
   }
 
   void undo() {
@@ -776,16 +862,21 @@ class EditorController extends ChangeNotifier {
     _scrollToOffsetRequests.add(clamped);
   }
 
-  void setFindPanelVisible(bool visible) {
-    if (_isFindPanelVisible == visible) return;
+  void setFindPanelVisible(bool visible, {bool? expandReplace}) {
+    if (expandReplace != null) {
+      _isReplaceExpanded = expandReplace;
+    }
+    final visibilityChanged = _isFindPanelVisible != visible;
     _isFindPanelVisible = visible;
     textController.highlightVisible = visible;
     if (visible) {
-      final sel = _normalizedSelection(textController.value);
-      if (!sel.isCollapsed && sel.end - sel.start <= 80) {
-        final selected = textController.text.substring(sel.start, sel.end);
-        if (!selected.contains('\n')) {
-          _searchQuery = selected;
+      if (visibilityChanged) {
+        final sel = _normalizedSelection(textController.value);
+        if (!sel.isCollapsed && sel.end - sel.start <= 80) {
+          final selected = textController.text.substring(sel.start, sel.end);
+          if (!selected.contains('\n')) {
+            _searchQuery = selected;
+          }
         }
       }
       _refreshSearchMatches();
@@ -793,6 +884,12 @@ class EditorController extends ChangeNotifier {
       textController.highlightMatches = const [];
       textController.activeMatchIndex = -1;
     }
+    notifyListeners();
+  }
+
+  void setReplaceExpanded(bool expanded) {
+    if (_isReplaceExpanded == expanded) return;
+    _isReplaceExpanded = expanded;
     notifyListeners();
   }
 
@@ -893,6 +990,231 @@ class EditorController extends ChangeNotifier {
     return TextAnalysisService.computeStatistics(textController.text);
   }
 
+  bool get hasNonEmptySelection {
+    final sel = textController.selection;
+    return sel.isValid && !sel.isCollapsed;
+  }
+
+  Future<bool> convertTraditionalToSimplified({
+    TraditionalToSimplifiedVariant? variant,
+  }) async {
+    if (_isDisposed || _isLoading) return false;
+    final effectiveVariant = variant ?? _settings.chineseConversionVariant;
+    if (variant != null && variant != _settings.chineseConversionVariant) {
+      _settings = _settings.copyWith(chineseConversionVariant: variant);
+      unawaited(_settingsStore.saveSettings(_settings));
+    }
+
+    final currentText = textController.text;
+    if (currentText.isEmpty) {
+      _emitNotice('当前文档为空，无需转换');
+      return false;
+    }
+
+    final sel = _normalizedSelection(textController.value);
+    final convertSlice = !sel.isCollapsed;
+    final targetText = convertSlice
+        ? currentText.substring(sel.start, sel.end)
+        : currentText;
+
+    final expectedVersion = _documentMutationVersion;
+    _isLoading = true;
+    _safeNotify();
+    try {
+      final converted = await _chineseConverterService.convertToSimplified(
+        targetText,
+        variant: effectiveVariant,
+      );
+      if (_isDisposed || _documentMutationVersion != expectedVersion) {
+        return false;
+      }
+      if (converted == targetText) {
+        _emitNotice('未检测到需要转换的繁体内容');
+        return false;
+      }
+
+      final nextText = convertSlice
+          ? currentText.replaceRange(sel.start, sel.end, converted)
+          : converted;
+
+      final nextSelection = convertSlice
+          ? TextSelection(
+              baseOffset: sel.start,
+              extentOffset: sel.start + converted.length,
+            )
+          : TextSelection.collapsed(
+              offset: sel.extentOffset.clamp(0, nextText.length),
+            );
+
+      _applyProgrammaticEdit(
+        TextEditingValue(
+          text: nextText,
+          selection: nextSelection,
+        ),
+        markDirty: true,
+        recordUndo: true,
+        forceNewUndoStep: true,
+      );
+
+      _emitNotice(
+        '已将${convertSlice ? '选中文本' : '全文'}转为简体（${effectiveVariant.label}）',
+        actionLabel: '撤销',
+        onAction: undo,
+      );
+      return true;
+    } catch (e) {
+      _emitNotice('繁转简失败：$e', isError: true);
+      return false;
+    } finally {
+      _isLoading = false;
+      _safeNotify();
+    }
+  }
+
+  Future<TextFormatResult> formatText({
+    TextFormatOptions? options,
+    bool selectionOnly = false,
+  }) async {
+    const emptyResult = TextFormatResult(
+      text: '',
+      paragraphCount: 0,
+      chapterCount: 0,
+      mergedLinesCount: 0,
+      removedBlankLinesCount: 0,
+      changed: false,
+    );
+    if (_isDisposed || _isLoading) {
+      return emptyResult;
+    }
+
+    final effectiveOptions = options ?? _settings.formatOptions;
+    if (effectiveOptions != _settings.formatOptions) {
+      _settings = _settings.copyWith(formatOptions: effectiveOptions);
+      unawaited(_settingsStore.saveSettings(_settings));
+    }
+
+    final currentText = textController.text;
+    if (currentText.isEmpty) {
+      _emitNotice('当前文档为空，无需排版');
+      return emptyResult;
+    }
+
+    final sel = _normalizedSelection(textController.value);
+    final formatSlice = selectionOnly && !sel.isCollapsed;
+    final targetText = formatSlice
+        ? currentText.substring(sel.start, sel.end)
+        : currentText;
+
+    final expectedVersion = _documentMutationVersion;
+    var workingText = targetText;
+    var convertedToSimplified = false;
+    final needsAsyncWork =
+        effectiveOptions.convertTraditionalToSimplified ||
+            workingText.length >= 20000;
+
+    if (needsAsyncWork) {
+      _isLoading = true;
+      _safeNotify();
+    }
+
+    late final TextFormatResult rawResult;
+    try {
+      if (effectiveOptions.convertTraditionalToSimplified) {
+        try {
+          final converted = await _chineseConverterService.convertToSimplified(
+            workingText,
+            variant: _settings.chineseConversionVariant,
+          );
+          if (_isDisposed || _documentMutationVersion != expectedVersion) {
+            return emptyResult;
+          }
+          convertedToSimplified = converted != workingText;
+          workingText = converted;
+        } catch (e) {
+          _emitNotice('繁转简失败：$e', isError: true);
+          return emptyResult;
+        }
+      }
+
+      if (workingText.length >= 20000) {
+        rawResult = await Isolate.run(
+          () => TextFormatterService.format(workingText, effectiveOptions),
+        );
+        if (_isDisposed || _documentMutationVersion != expectedVersion) {
+          return emptyResult;
+        }
+      } else {
+        rawResult = TextFormatterService.format(workingText, effectiveOptions);
+      }
+    } finally {
+      if (needsAsyncWork) {
+        _isLoading = false;
+        _safeNotify();
+      }
+    }
+
+    final overallChanged = rawResult.text != targetText;
+    final result = TextFormatResult(
+      text: rawResult.text,
+      paragraphCount: rawResult.paragraphCount,
+      chapterCount: rawResult.chapterCount,
+      mergedLinesCount: rawResult.mergedLinesCount,
+      removedBlankLinesCount: rawResult.removedBlankLinesCount,
+      changed: overallChanged,
+    );
+
+    if (!result.changed) {
+      _emitNotice('文本格式已整洁，无需调整');
+      return result;
+    }
+
+    final nextText = formatSlice
+        ? currentText.replaceRange(sel.start, sel.end, result.text)
+        : result.text;
+
+    final nextSelection = formatSlice
+        ? TextSelection(
+            baseOffset: sel.start,
+            extentOffset: sel.start + result.text.length,
+          )
+        : const TextSelection.collapsed(offset: 0);
+
+    _applyProgrammaticEdit(
+      TextEditingValue(
+        text: nextText,
+        selection: nextSelection,
+      ),
+      markDirty: true,
+      recordUndo: true,
+      forceNewUndoStep: true,
+    );
+
+    if (!formatSlice) {
+      _scrollToOffsetRequests.add(0);
+    }
+
+    final details = <String>[
+      if (convertedToSimplified) '已繁转简',
+      '整理 ${result.paragraphCount} 段',
+    ];
+    if (result.chapterCount > 0) {
+      details.add('${result.chapterCount} 章');
+    }
+    if (result.mergedLinesCount > 0) {
+      details.add('合并 ${result.mergedLinesCount} 处断行');
+    }
+    if (result.removedBlankLinesCount > 0) {
+      details.add('清理 ${result.removedBlankLinesCount} 空行');
+    }
+
+    _emitNotice(
+      '排版完成：${details.join('，')}',
+      actionLabel: '撤销',
+      onAction: undo,
+    );
+    return result;
+  }
+
   void _onTextControllerChanged() {
     if (_isUpdatingProgrammatically || _isDisposed) return;
 
@@ -901,6 +1223,7 @@ class EditorController extends ChangeNotifier {
     final selectionChanged = current.selection != _lastKnownValue.selection;
 
     if (textChanged) {
+      _documentMutationVersion++;
       _undoHistory.recordChange(_lastKnownValue, current);
       _document = _document.copyWith(isDirty: true);
       _recomputeMetrics();
@@ -931,6 +1254,9 @@ class EditorController extends ChangeNotifier {
       );
     }
 
+    if (previous.text != nextValue.text) {
+      _documentMutationVersion++;
+    }
     _setControllerValueProgrammatically(nextValue);
 
     if (markDirty && previous.text != nextValue.text) {
@@ -1094,9 +1420,21 @@ class EditorController extends ChangeNotifier {
     return idx < 0 ? text.length : idx;
   }
 
-  void _emitNotice(String message, {bool isError = false}) {
+  void _emitNotice(
+    String message, {
+    bool isError = false,
+    String? actionLabel,
+    VoidCallback? onAction,
+  }) {
     if (_isDisposed) return;
-    _notifications.add(EditorNotification(message: message, isError: isError));
+    _notifications.add(
+      EditorNotification(
+        message: message,
+        isError: isError,
+        actionLabel: actionLabel,
+        onAction: onAction,
+      ),
+    );
   }
 
   void _safeNotify() {
@@ -1111,6 +1449,9 @@ class EditorController extends ChangeNotifier {
     _searchDebounce?.cancel();
     _autosaveDebounce?.cancel();
     _intentSubscription?.cancel();
+    if (_ownsChineseConverter) {
+      _chineseConverterService.dispose();
+    }
     textController.removeListener(_onTextControllerChanged);
     textController.dispose();
     _notifications.close();

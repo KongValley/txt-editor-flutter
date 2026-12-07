@@ -1,0 +1,15 @@
+enum EditorMenuAction {
+  newFile,
+  openFile,
+  saveAs,
+  oneTapFormat,
+  traditionalToSimplified,
+  encoding,
+  findReplace,
+  goToLine,
+  statistics,
+  shareText,
+  shareFile,
+  revealInFolder,
+  settings,
+}

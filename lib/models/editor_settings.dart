@@ -1,4 +1,6 @@
 import 'dart:convert';
+import '../services/chinese_converter_service.dart';
+import 'format_options.dart';
 
 enum EditorThemePreset {
   system('跟随系统', '自动适配系统浅色或深色'),
@@ -50,6 +52,8 @@ class EditorSettings {
     this.keepScreenOnInReadMode = true,
     this.showQuickAccessoryBar = true,
     this.autoSaveDraft = true,
+    this.formatOptions = const TextFormatOptions(),
+    this.chineseConversionVariant = TraditionalToSimplifiedVariant.standard,
   });
 
   final EditorThemePreset themePreset;
@@ -62,6 +66,8 @@ class EditorSettings {
   final bool keepScreenOnInReadMode;
   final bool showQuickAccessoryBar;
   final bool autoSaveDraft;
+  final TextFormatOptions formatOptions;
+  final TraditionalToSimplifiedVariant chineseConversionVariant;
 
   String get tabString => ' ' * tabWidth;
 
@@ -76,6 +82,8 @@ class EditorSettings {
     bool? keepScreenOnInReadMode,
     bool? showQuickAccessoryBar,
     bool? autoSaveDraft,
+    TextFormatOptions? formatOptions,
+    TraditionalToSimplifiedVariant? chineseConversionVariant,
   }) {
     return EditorSettings(
       themePreset: themePreset ?? this.themePreset,
@@ -90,6 +98,9 @@ class EditorSettings {
       showQuickAccessoryBar:
           showQuickAccessoryBar ?? this.showQuickAccessoryBar,
       autoSaveDraft: autoSaveDraft ?? this.autoSaveDraft,
+      formatOptions: formatOptions ?? this.formatOptions,
+      chineseConversionVariant:
+          chineseConversionVariant ?? this.chineseConversionVariant,
     );
   }
 
@@ -105,6 +116,8 @@ class EditorSettings {
       'keepScreenOnInReadMode': keepScreenOnInReadMode,
       'showQuickAccessoryBar': showQuickAccessoryBar,
       'autoSaveDraft': autoSaveDraft,
+      'formatOptions': formatOptions.toJson(),
+      'chineseConversionVariant': chineseConversionVariant.name,
     };
   }
 
@@ -112,6 +125,7 @@ class EditorSettings {
     final fontSize = (json['fontSize'] as num?)?.toDouble() ?? 16.0;
     final lineHeight = (json['lineHeight'] as num?)?.toDouble() ?? 1.6;
     final tabWidth = (json['tabWidth'] as num?)?.toInt() ?? 2;
+    final rawFormat = json['formatOptions'];
     return EditorSettings(
       themePreset: EditorThemePreset.fromKey(json['themePreset'] as String?),
       fontSize: fontSize.clamp(12.0, 28.0),
@@ -123,6 +137,12 @@ class EditorSettings {
       keepScreenOnInReadMode: json['keepScreenOnInReadMode'] as bool? ?? true,
       showQuickAccessoryBar: json['showQuickAccessoryBar'] as bool? ?? true,
       autoSaveDraft: json['autoSaveDraft'] as bool? ?? true,
+      formatOptions: rawFormat is Map<String, dynamic>
+          ? TextFormatOptions.fromJson(rawFormat)
+          : const TextFormatOptions(),
+      chineseConversionVariant: TraditionalToSimplifiedVariant.fromKey(
+        json['chineseConversionVariant'] as String?,
+      ),
     );
   }
 

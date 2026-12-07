@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../controllers/editor_controller.dart';
 import '../models/editor_settings.dart';
 import '../services/text_analysis_service.dart';
@@ -21,16 +23,21 @@ class EditorCanvas extends StatefulWidget {
 }
 
 class _EditorCanvasState extends State<EditorCanvas> {
-  static const double _topBottomPadding = 14.0;
-  static const double _horizontalPadding = 12.0;
+  static const double _topBottomPadding = 16.0;
+  static const double _mobileHorizontalPadding = 12.0;
+  static const double _desktopHorizontalPadding = 20.0;
   static const int _wrappedGutterMaxChars = 60000;
 
   final ScrollController _verticalController = ScrollController();
   final ScrollController _horizontalController = ScrollController();
   StreamSubscription<int>? _scrollSub;
+  Timer? _layoutDebounce;
+  String? _pendingDebouncedText;
+  bool _allowLargeWrappedSync = false;
 
   String _cachedText = '';
   double _cachedWidth = -1;
+  double _cachedHorizontalPadding = _mobileHorizontalPadding;
   double _cachedFontSize = -1;
   double _cachedLineHeight = -1;
   EditorFontFamily? _cachedFontFamily;
@@ -61,6 +68,7 @@ class _EditorCanvasState extends State<EditorCanvas> {
 
   @override
   void dispose() {
+    _layoutDebounce?.cancel();
     _scrollSub?.cancel();
     _verticalController.dispose();
     _horizontalController.dispose();
@@ -110,21 +118,46 @@ class _EditorCanvasState extends State<EditorCanvas> {
     );
   }
 
+  (String?, List<String>?) _resolveEditorFont(EditorSettings settings) {
+    final platform = defaultTargetPlatform;
+    switch (settings.fontFamily) {
+      case EditorFontFamily.system:
+        return (
+          EditorTheme.uiFontFamilyFor(platform),
+          EditorTheme.uiFontFallbackFor(platform),
+        );
+      case EditorFontFamily.monospace:
+        return (
+          EditorTheme.monoFontFamilyFor(platform),
+          EditorTheme.monoFontFallbackFor(platform),
+        );
+      case EditorFontFamily.serif:
+        return (
+          EditorTheme.serifFontFamilyFor(platform),
+          EditorTheme.serifFontFallbackFor(platform),
+        );
+    }
+  }
+
   TextStyle _buildTextStyle(BuildContext context, EditorSettings settings) {
     final palette = context.editorPalette;
+    final (fontFamily, fontFamilyFallback) = _resolveEditorFont(settings);
     return TextStyle(
       fontSize: settings.fontSize,
       height: settings.lineHeight,
-      fontFamily: settings.fontFamily.fontFamily,
+      fontFamily: fontFamily,
+      fontFamilyFallback: fontFamilyFallback,
       color: palette.editorText,
     );
   }
 
   StrutStyle _buildStrutStyle(EditorSettings settings) {
+    final (fontFamily, fontFamilyFallback) = _resolveEditorFont(settings);
     return StrutStyle(
       fontSize: settings.fontSize,
       height: settings.lineHeight,
-      fontFamily: settings.fontFamily.fontFamily,
+      fontFamily: fontFamily,
+      fontFamilyFallback: fontFamilyFallback,
       forceStrutHeight: true,
     );
   }
@@ -133,13 +166,15 @@ class _EditorCanvasState extends State<EditorCanvas> {
     required BuildContext context,
     required EditorSettings settings,
     required double textAreaWidth,
+    required double horizontalPadding,
   }) {
     final text = widget.controller.textController.text;
     final scaler = MediaQuery.textScalerOf(context);
-    final innerWidth = math.max(120.0, textAreaWidth - _horizontalPadding * 2);
+    final innerWidth = math.max(120.0, textAreaWidth - horizontalPadding * 2);
 
     final unchanged = _cachedText == text &&
         (_cachedWidth - innerWidth).abs() < 0.5 &&
+        (_cachedHorizontalPadding - horizontalPadding).abs() < 0.5 &&
         _cachedFontSize == settings.fontSize &&
         _cachedLineHeight == settings.lineHeight &&
         _cachedFontFamily == settings.fontFamily &&
@@ -149,8 +184,43 @@ class _EditorCanvasState extends State<EditorCanvas> {
 
     if (unchanged) return;
 
+    final onlyTextChangedForLargeWrapped = settings.wordWrap &&
+        settings.showLineNumbers &&
+        text.length > 15000 &&
+        text.length <= _wrappedGutterMaxChars &&
+        _lineTops.isNotEmpty &&
+        !_allowLargeWrappedSync &&
+        _cachedText != text &&
+        (_cachedWidth - innerWidth).abs() < 0.5 &&
+        (_cachedHorizontalPadding - horizontalPadding).abs() < 0.5 &&
+        _cachedFontSize == settings.fontSize &&
+        _cachedLineHeight == settings.lineHeight &&
+        _cachedFontFamily == settings.fontFamily &&
+        _cachedWordWrap == settings.wordWrap &&
+        _cachedShowLineNumbers == settings.showLineNumbers &&
+        _cachedTextScaler == scaler;
+
+    if (onlyTextChangedForLargeWrapped) {
+      if (_pendingDebouncedText != text) {
+        _pendingDebouncedText = text;
+        _layoutDebounce?.cancel();
+        _layoutDebounce = Timer(const Duration(milliseconds: 75), () {
+          if (!mounted) return;
+          setState(() {
+            _allowLargeWrappedSync = true;
+          });
+        });
+      }
+      return;
+    }
+
+    _allowLargeWrappedSync = false;
+    _pendingDebouncedText = null;
+    _layoutDebounce?.cancel();
+
     _cachedText = text;
     _cachedWidth = innerWidth;
+    _cachedHorizontalPadding = horizontalPadding;
     _cachedFontSize = settings.fontSize;
     _cachedLineHeight = settings.lineHeight;
     _cachedFontFamily = settings.fontFamily;
@@ -264,6 +334,9 @@ class _EditorCanvasState extends State<EditorCanvas> {
 
         return LayoutBuilder(
           builder: (context, constraints) {
+            final horizontalPadding = constraints.maxWidth >= 720
+                ? _desktopHorizontalPadding
+                : _mobileHorizontalPadding;
             final showGutter = settings.showLineNumbers &&
                 (!settings.wordWrap ||
                     controller.textController.text.length <=
@@ -279,16 +352,17 @@ class _EditorCanvasState extends State<EditorCanvas> {
               context: context,
               settings: settings,
               textAreaWidth: availableTextWidth,
+              horizontalPadding: horizontalPadding,
             );
 
             final textStyle = _buildTextStyle(context, settings);
             final strutStyle = _buildStrutStyle(settings);
 
-            final textField = TextField(
+            final rawTextField = TextField(
               controller: controller.textController,
               focusNode: widget.focusNode,
-              readOnly: isReadMode,
-              showCursor: !isReadMode,
+              readOnly: isReadMode || controller.isLoading,
+              showCursor: !isReadMode && !controller.isLoading,
               enableInteractiveSelection: true,
               maxLines: null,
               keyboardType: TextInputType.multiline,
@@ -296,16 +370,46 @@ class _EditorCanvasState extends State<EditorCanvas> {
               scrollPhysics: const NeverScrollableScrollPhysics(),
               style: textStyle,
               strutStyle: strutStyle,
-              cursorColor: Theme.of(context).colorScheme.primary,
+              cursorColor: palette.accent,
               decoration: InputDecoration(
                 isCollapsed: true,
                 border: InputBorder.none,
-                hintText: isReadMode ? '当前文档为空' : '开始输入内容，或从左上角菜单打开 TXT 文件...',
+                hintText: isReadMode ? '当前文档为空' : '开始输入内容，或打开本地 TXT 文件...',
                 hintStyle: textStyle.copyWith(color: palette.hintText),
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: _horizontalPadding,
+                contentPadding: EdgeInsets.symmetric(
+                  horizontal: horizontalPadding,
                   vertical: _topBottomPadding,
                 ),
+              ),
+            );
+
+            final textField = CallbackShortcuts(
+              bindings: isReadMode
+                  ? const {}
+                  : <ShortcutActivator, VoidCallback>{
+                      const SingleActivator(LogicalKeyboardKey.tab):
+                          controller.insertIndent,
+                      const SingleActivator(
+                        LogicalKeyboardKey.tab,
+                        shift: true,
+                      ): controller.outdentLines,
+                    },
+              child: Actions(
+                actions: <Type, Action<Intent>>{
+                  UndoTextIntent: CallbackAction<UndoTextIntent>(
+                    onInvoke: (_) {
+                      controller.undo();
+                      return null;
+                    },
+                  ),
+                  RedoTextIntent: CallbackAction<RedoTextIntent>(
+                    onInvoke: (_) {
+                      controller.redo();
+                      return null;
+                    },
+                  ),
+                },
+                child: rawTextField,
               ),
             );
 
@@ -320,7 +424,7 @@ class _EditorCanvasState extends State<EditorCanvas> {
                       child: SizedBox(
                         width: math.max(
                           availableTextWidth,
-                          _unwrappedMaxLineWidth + _horizontalPadding * 2 + 48,
+                          _unwrappedMaxLineWidth + horizontalPadding * 2 + 48,
                         ),
                         child: textField,
                       ),
@@ -359,12 +463,21 @@ class _EditorCanvasState extends State<EditorCanvas> {
                               topPadding: _topBottomPadding,
                               lineHeightPx: _measuredLineHeightPx,
                               activeLine: controller.cursorPosition.line,
-                              fontSize: math.max(11.0, settings.fontSize * 0.78),
+                              fontSize: (settings.fontSize * 0.78)
+                                  .roundToDouble()
+                                  .clamp(11.0, 22.0),
+                              fontFamily: EditorTheme.monoFontFamilyFor(
+                                defaultTargetPlatform,
+                              ),
+                              fontFamilyFallback:
+                                  EditorTheme.monoFontFallbackFor(
+                                    defaultTargetPlatform,
+                                  ),
                               backgroundColor: palette.gutterBackground,
-                              borderColor: palette.chromeBorder,
+                              borderColor: palette.dividerSubtle,
                               textColor: palette.gutterText,
-                              activeTextColor:
-                                  Theme.of(context).colorScheme.primary,
+                              activeTextColor: palette.accent,
+                              activeBackgroundColor: palette.accentSoft,
                             ),
                           Expanded(child: editorArea),
                         ],
@@ -390,10 +503,13 @@ class _LineNumberGutter extends StatelessWidget {
     required this.lineHeightPx,
     required this.activeLine,
     required this.fontSize,
+    required this.fontFamily,
+    this.fontFamilyFallback,
     required this.backgroundColor,
     required this.borderColor,
     required this.textColor,
     required this.activeTextColor,
+    required this.activeBackgroundColor,
   });
 
   final double width;
@@ -403,10 +519,13 @@ class _LineNumberGutter extends StatelessWidget {
   final double lineHeightPx;
   final int activeLine;
   final double fontSize;
+  final String fontFamily;
+  final List<String>? fontFamilyFallback;
   final Color backgroundColor;
   final Color borderColor;
   final Color textColor;
   final Color activeTextColor;
+  final Color activeBackgroundColor;
 
   @override
   Widget build(BuildContext context) {
@@ -418,10 +537,13 @@ class _LineNumberGutter extends StatelessWidget {
         lineHeightPx: lineHeightPx,
         activeLine: activeLine,
         fontSize: fontSize,
+        fontFamily: fontFamily,
+        fontFamilyFallback: fontFamilyFallback,
         backgroundColor: backgroundColor,
         borderColor: borderColor,
         textColor: textColor,
         activeTextColor: activeTextColor,
+        activeBackgroundColor: activeBackgroundColor,
       ),
     );
   }
@@ -434,10 +556,13 @@ class _LineNumberPainter extends CustomPainter {
     required this.lineHeightPx,
     required this.activeLine,
     required this.fontSize,
+    required this.fontFamily,
+    this.fontFamilyFallback,
     required this.backgroundColor,
     required this.borderColor,
     required this.textColor,
     required this.activeTextColor,
+    required this.activeBackgroundColor,
   });
 
   final List<double> lineTops;
@@ -445,10 +570,13 @@ class _LineNumberPainter extends CustomPainter {
   final double lineHeightPx;
   final int activeLine;
   final double fontSize;
+  final String fontFamily;
+  final List<String>? fontFamilyFallback;
   final Color backgroundColor;
   final Color borderColor;
   final Color textColor;
   final Color activeTextColor;
+  final Color activeBackgroundColor;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -475,12 +603,16 @@ class _LineNumberPainter extends CustomPainter {
 
     final normalStyle = TextStyle(
       fontSize: fontSize,
-      fontFamily: 'monospace',
+      fontFamily: fontFamily,
+      fontFamilyFallback: fontFamilyFallback,
+      fontFeatures: const [FontFeature.tabularFigures()],
       color: textColor,
     );
     final activeStyle = TextStyle(
       fontSize: fontSize,
-      fontFamily: 'monospace',
+      fontFamily: fontFamily,
+      fontFamilyFallback: fontFamilyFallback,
+      fontFeatures: const [FontFeature.tabularFigures()],
       fontWeight: FontWeight.w600,
       color: activeTextColor,
     );
@@ -496,6 +628,16 @@ class _LineNumberPainter extends CustomPainter {
 
       final lineNumber = i + 1;
       final isActive = lineNumber == activeLine;
+      if (isActive) {
+        final pillPaint = Paint()..color = activeBackgroundColor;
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(4, y + 1, size.width - 8, lineHeightPx - 2),
+            const Radius.circular(4),
+          ),
+          pillPaint,
+        );
+      }
       painter.text = TextSpan(
         text: '$lineNumber',
         style: isActive ? activeStyle : normalStyle,
@@ -527,9 +669,12 @@ class _LineNumberPainter extends CustomPainter {
     return oldDelegate.lineTops != lineTops ||
         oldDelegate.activeLine != activeLine ||
         oldDelegate.fontSize != fontSize ||
+        oldDelegate.fontFamily != fontFamily ||
+        oldDelegate.fontFamilyFallback != fontFamilyFallback ||
         oldDelegate.lineHeightPx != lineHeightPx ||
         oldDelegate.backgroundColor != backgroundColor ||
         oldDelegate.textColor != textColor ||
-        oldDelegate.activeTextColor != activeTextColor;
+        oldDelegate.activeTextColor != activeTextColor ||
+        oldDelegate.activeBackgroundColor != activeBackgroundColor;
   }
 }

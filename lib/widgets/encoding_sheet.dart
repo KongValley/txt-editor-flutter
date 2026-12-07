@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import '../controllers/editor_controller.dart';
 import '../models/text_document.dart';
+import '../theme/editor_theme.dart';
+import 'design_system.dart';
 import 'dialogs.dart';
 
 class EncodingAndLineEndingSheet extends StatefulWidget {
@@ -23,116 +25,76 @@ class _EncodingAndLineEndingSheetState
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
+    final palette = context.editorPalette;
+
     return AnimatedBuilder(
       animation: widget.controller,
       builder: (context, _) {
         final doc = widget.controller.document;
         final canReopen = doc.rawBytes != null;
 
-        return SafeArea(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    const Text(
-                      '编码与换行符',
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w700,
+        return AppPanelScaffold(
+          title: '编码与换行符',
+          subtitle: '切换保存字符集、修复乱码或统一换行符',
+          icon: Icons.translate_rounded,
+          body: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const AppSectionLabel('换行符格式'),
+              AppPillSegment<LineEnding>(
+                expand: true,
+                selected: doc.lineEnding,
+                onSelected: widget.controller.changeLineEnding,
+                options: LineEnding.values
+                    .map(
+                      (ending) => AppPillSegmentOption<LineEnding>(
+                        value: ending,
+                        label: ending.shortLabel,
+                        tooltip: '${ending.label} (${ending.description})',
                       ),
-                    ),
-                    const Spacer(),
-                    IconButton(
-                      icon: const Icon(Icons.close_rounded),
-                      onPressed: () => Navigator.pop(context),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  '换行符格式',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: colorScheme.onSurfaceVariant,
+                    )
+                    .toList(),
+              ),
+              const SizedBox(height: 16),
+              const AppSectionLabel('字符编码操作方式'),
+              AppPillSegment<int>(
+                expand: true,
+                selected: _modeIndex,
+                onSelected: (index) => setState(() => _modeIndex = index),
+                options: [
+                  const AppPillSegmentOption<int>(
+                    value: 0,
+                    label: '转换保存编码',
                   ),
-                ),
-                const SizedBox(height: 8),
-                SegmentedButton<LineEnding>(
-                  segments: LineEnding.values
-                      .map(
-                        (ending) => ButtonSegment<LineEnding>(
-                          value: ending,
-                          label: Text(ending.shortLabel),
-                          tooltip: '${ending.label} (${ending.description})',
-                        ),
-                      )
-                      .toList(),
-                  selected: {doc.lineEnding},
-                  onSelectionChanged: (selection) {
-                    widget.controller.changeLineEnding(selection.first);
-                  },
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  '字符编码操作方式',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: colorScheme.onSurfaceVariant,
+                  AppPillSegmentOption<int>(
+                    value: 1,
+                    enabled: canReopen,
+                    label: '按编码重新解码',
                   ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text(
+                _modeIndex == 0
+                    ? '保留当前文字内容，下次保存时按所选编码写入（适用于统一转成 UTF-8 或 GBK）。'
+                    : '遇到乱码时，用所选编码重新解析原文件字节（未保存编辑将被覆盖）。',
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.45,
+                  color: palette.textMuted,
                 ),
-                const SizedBox(height: 8),
-                SegmentedButton<int>(
-                  segments: [
-                    const ButtonSegment<int>(
-                      value: 0,
-                      label: Text('转换保存编码'),
-                    ),
-                    ButtonSegment<int>(
-                      value: 1,
-                      enabled: canReopen,
-                      label: const Text('按编码重新解码'),
-                    ),
-                  ],
-                  selected: {_modeIndex},
-                  onSelectionChanged: (selection) {
-                    setState(() => _modeIndex = selection.first);
-                  },
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  _modeIndex == 0
-                      ? '保留当前文字内容，下次保存时按所选编码写入（适用于统一转成 UTF-8 或 GBK）。'
-                      : '遇到乱码时，用所选编码重新解析原文件字节（未保存编辑将被覆盖）。',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: colorScheme.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                ...TextEncoding.values.map((encoding) {
+              ),
+              const SizedBox(height: 12),
+              AppSectionGroup(
+                children: TextEncoding.values.map((encoding) {
                   final selected = doc.encoding == encoding;
-                  return ListTile(
-                    dense: true,
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 6),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    selected: selected,
-                    title: Text(encoding.label),
-                    trailing: selected
-                        ? Icon(Icons.check_rounded, color: colorScheme.primary)
-                        : null,
+                  return AppInteractiveSurface(
                     onTap: () async {
+                      final navigator = Navigator.of(context);
                       if (_modeIndex == 0) {
                         widget.controller.convertEncoding(encoding);
-                        if (context.mounted) Navigator.pop(context);
+                        navigator.pop();
                         return;
                       }
 
@@ -147,12 +109,68 @@ class _EncodingAndLineEndingSheetState
                         if (!confirmed) return;
                       }
                       await widget.controller.reopenWithEncoding(encoding);
-                      if (context.mounted) Navigator.pop(context);
+                      if (mounted) navigator.pop();
+                    },
+                    builder: (context, hovered, pressed, t) {
+                      final livePalette = context.editorPalette;
+                      final Color bg;
+                      if (selected) {
+                        bg = pressed
+                            ? livePalette.pressedSurface
+                            : Color.lerp(
+                                livePalette.activeSurface,
+                                livePalette.activeHoverSurface,
+                                t,
+                              )!;
+                      } else {
+                        bg = pressed
+                            ? livePalette.pressedSurface
+                            : Color.lerp(
+                                livePalette.hoverSurface.withValues(alpha: 0.0),
+                                livePalette.hoverSurface,
+                                t,
+                              )!;
+                      }
+
+                      return Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 11,
+                        ),
+                        decoration: BoxDecoration(
+                          color: bg,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                encoding.label,
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: selected
+                                      ? FontWeight.w600
+                                      : FontWeight.w500,
+                                  color: selected
+                                      ? livePalette.accent
+                                      : livePalette.textPrimary,
+                                ),
+                              ),
+                            ),
+                            if (selected)
+                              Icon(
+                                Icons.check_rounded,
+                                size: 18,
+                                color: livePalette.accent,
+                              ),
+                          ],
+                        ),
+                      );
                     },
                   );
-                }),
-              ],
-            ),
+                }).toList(),
+              ),
+            ],
           ),
         );
       },

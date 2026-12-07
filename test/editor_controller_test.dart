@@ -4,8 +4,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:txt_editor/controllers/editor_controller.dart';
 import 'package:txt_editor/models/editor_settings.dart';
+import 'package:txt_editor/models/format_options.dart';
 import 'package:txt_editor/models/recent_file.dart';
 import 'package:txt_editor/models/text_document.dart';
+import 'package:txt_editor/services/chinese_converter_service.dart';
 import 'package:txt_editor/services/draft_repository.dart';
 import 'package:txt_editor/services/platform_bridge.dart';
 import 'package:txt_editor/services/settings_repository.dart';
@@ -136,6 +138,18 @@ class _FakePlatformBridge implements PlatformBridge {
   Stream<IncomingIntentPayload> get intentStream => intentController.stream;
 
   @override
+  bool get supportsRevealInFolder => false;
+
+  @override
+  bool get supportsFileShare => true;
+
+  @override
+  String? get shareTextFeedback => null;
+
+  @override
+  Future<bool> revealFile(String uri) async => false;
+
+  @override
   Future<void> setKeepScreenOn(bool enabled) async {
     keepScreenOn = enabled;
   }
@@ -156,21 +170,50 @@ class _FakePlatformBridge implements PlatformBridge {
   Future<void> writeAppFile(String name, String content) async {}
 }
 
+class _FakeChineseConverterService implements ChineseConverterService {
+  TraditionalToSimplifiedVariant? lastVariant;
+  Completer<String>? pendingCompleter;
+
+  @override
+  Future<String> convertToSimplified(
+    String text, {
+    TraditionalToSimplifiedVariant variant =
+        TraditionalToSimplifiedVariant.standard,
+  }) async {
+    lastVariant = variant;
+    if (pendingCompleter != null) {
+      return pendingCompleter!.future;
+    }
+    return text
+        .replaceAll('繁體', '繁体')
+        .replaceAll('風起', '风起')
+        .replaceAll('後記', '后记')
+        .replaceAll('與', '与')
+        .replaceAll('軟體', variant == TraditionalToSimplifiedVariant.taiwanWithPhrases ? '软件' : '软体');
+  }
+
+  @override
+  void dispose() {}
+}
+
 void main() {
   group('EditorController', () {
     late _FakePlatformBridge bridge;
     late _InMemorySettingsStore settingsStore;
     late _InMemoryDraftStore draftStore;
+    late _FakeChineseConverterService chineseConverter;
     late EditorController controller;
 
     setUp(() {
       bridge = _FakePlatformBridge();
       settingsStore = _InMemorySettingsStore();
       draftStore = _InMemoryDraftStore();
+      chineseConverter = _FakeChineseConverterService();
       controller = EditorController(
         platformBridge: bridge,
         settingsStore: settingsStore,
         draftStore: draftStore,
+        chineseConverterService: chineseConverter,
       );
     });
 
@@ -357,6 +400,169 @@ void main() {
       controller.toggleReadMode();
       expect(controller.isReadMode, isFalse);
       expect(bridge.keepScreenOn, isFalse);
+    });
+
+    test('formats whole document and selection with undo support and persists options', () async {
+      await controller.initialize();
+      controller.textController.value = const TextEditingValue(
+        text: '第一章 开始\n\n\n   一段混乱的文本   \n\n第二段',
+        selection: TextSelection.collapsed(offset: 0),
+      );
+
+      final result = await controller.formatText(
+        options: TextFormatOptions.fromPreset(FormatPreset.novelCompact),
+      );
+      expect(result.changed, isTrue);
+      expect(
+        controller.textController.text,
+        '第一章 开始\n\u3000\u3000一段混乱的文本\n\u3000\u3000第二段',
+      );
+      expect(controller.document.isDirty, isTrue);
+      expect(
+        settingsStore.settings.formatOptions.spacing,
+        ParagraphSpacing.compact,
+      );
+
+      // Undo restores exact messy text
+      controller.undo();
+      expect(
+        controller.textController.text,
+        '第一章 开始\n\n\n   一段混乱的文本   \n\n第二段',
+      );
+
+      // Selection-only formatting leaves surrounding lines untouched
+      controller.textController.value = const TextEditingValue(
+        text: '开头保留\n   选中第一行\n\n   选中第二行\n结尾保留',
+        selection: TextSelection(baseOffset: 5, extentOffset: 20),
+      );
+      await controller.formatText(
+        options: TextFormatOptions.fromPreset(FormatPreset.cleanPlainText),
+        selectionOnly: true,
+      );
+      expect(
+        controller.textController.text,
+        '开头保留\n选中第一行\n\n选中第二行\n结尾保留',
+      );
+    });
+
+    test('converts Traditional to Simplified for full doc, selection, and combined format with undo', () async {
+      await controller.initialize();
+      controller.textController.value = const TextEditingValue(
+        text: '第一章 風起\n軟體與繁體文字',
+        selection: TextSelection.collapsed(offset: 0),
+      );
+
+      final changed = await controller.convertTraditionalToSimplified(
+        variant: TraditionalToSimplifiedVariant.taiwanWithPhrases,
+      );
+      expect(changed, isTrue);
+      expect(controller.textController.text, '第一章 风起\n软件与繁体文字');
+      expect(controller.document.isDirty, isTrue);
+
+      controller.undo();
+      expect(controller.textController.text, '第一章 風起\n軟體與繁體文字');
+
+      // Selection-only conversion leaves unselected Traditional text untouched
+      controller.textController.value = const TextEditingValue(
+        text: '繁體保留 繁體轉換',
+        selection: TextSelection(baseOffset: 5, extentOffset: 9),
+      );
+      await controller.convertTraditionalToSimplified();
+      expect(controller.textController.text, '繁體保留 繁体轉換');
+
+      // Combined format + Traditional-to-Simplified in one undoable step
+      controller.textController.value = const TextEditingValue(
+        text: '   後記   \n\n\n   繁體故事   ',
+        selection: TextSelection.collapsed(offset: 0),
+      );
+      final combined = await controller.formatText(
+        options: TextFormatOptions.fromPreset(FormatPreset.novelCompact)
+            .copyWith(convertTraditionalToSimplified: true),
+      );
+      expect(combined.changed, isTrue);
+      expect(controller.textController.text, '后记\n\u3000\u3000繁体故事');
+
+      controller.undo();
+      expect(controller.textController.text, '   後記   \n\n\n   繁體故事   ');
+    });
+
+    test('discards stale async conversion result when document changes in flight', () async {
+      await controller.initialize();
+      final completer = Completer<String>();
+      chineseConverter.pendingCompleter = completer;
+
+      controller.textController.value = const TextEditingValue(
+        text: '舊繁體內容',
+        selection: TextSelection.collapsed(offset: 0),
+      );
+
+      final future = controller.convertTraditionalToSimplified();
+      expect(controller.isLoading, isTrue);
+
+      // Simulate user editing or resetting the document before async finishes.
+      controller.newBlankDocument();
+      controller.textController.value = const TextEditingValue(
+        text: '全新文档内容',
+        selection: TextSelection.collapsed(offset: 0),
+      );
+
+      completer.complete('旧繁体内容');
+      final changed = await future;
+      expect(changed, isFalse);
+      expect(controller.isLoading, isFalse);
+      expect(controller.textController.text, '全新文档内容');
+    });
+
+    test('discards stale async formatText result when document changes during conversion', () async {
+      await controller.initialize();
+      final completer = Completer<String>();
+      chineseConverter.pendingCompleter = completer;
+
+      controller.textController.value = const TextEditingValue(
+        text: '   繁體舊正文   ',
+        selection: TextSelection.collapsed(offset: 0),
+      );
+
+      final future = controller.formatText(
+        options: TextFormatOptions.fromPreset(FormatPreset.novelCompact)
+            .copyWith(convertTraditionalToSimplified: true),
+      );
+      expect(controller.isLoading, isTrue);
+
+      controller.textController.value = const TextEditingValue(
+        text: '用户已改写的新内容',
+        selection: TextSelection.collapsed(offset: 0),
+      );
+
+      completer.complete('   繁体旧正文   ');
+      final result = await future;
+      expect(result.changed, isFalse);
+      expect(controller.isLoading, isFalse);
+      expect(controller.textController.text, '用户已改写的新内容');
+    });
+
+    test('completes cleanly if controller is disposed while async conversion is in flight', () async {
+      final completer = Completer<String>();
+      final localConverter = _FakeChineseConverterService()
+        ..pendingCompleter = completer;
+      final localController = EditorController(
+        platformBridge: bridge,
+        settingsStore: settingsStore,
+        draftStore: draftStore,
+        chineseConverterService: localConverter,
+      );
+      await localController.initialize();
+      localController.textController.value = const TextEditingValue(
+        text: '繁體待轉換',
+        selection: TextSelection.collapsed(offset: 0),
+      );
+
+      final future = localController.convertTraditionalToSimplified();
+      localController.dispose();
+
+      completer.complete('繁体待转换');
+      final changed = await future;
+      expect(changed, isFalse);
     });
   });
 }

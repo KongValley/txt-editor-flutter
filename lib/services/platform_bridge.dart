@@ -127,6 +127,10 @@ abstract class PlatformBridge {
   Stream<IncomingIntentPayload> get intentStream;
   Future<void> shareText(String text, {String? subject});
   Future<void> shareFile(String fileName, Uint8List bytes);
+  Future<bool> revealFile(String uri);
+  bool get supportsRevealInFolder;
+  bool get supportsFileShare;
+  String? get shareTextFeedback;
   Future<void> setKeepScreenOn(bool enabled);
   Future<void> writeAppFile(String name, String content);
   Future<String?> readAppFile(String name);
@@ -333,6 +337,18 @@ class AndroidPlatformBridge implements PlatformBridge {
       throw PlatformBridgeException(e.code, e.message ?? '分享文件失败');
     }
   }
+
+  @override
+  bool get supportsRevealInFolder => false;
+
+  @override
+  bool get supportsFileShare => true;
+
+  @override
+  String? get shareTextFeedback => null;
+
+  @override
+  Future<bool> revealFile(String uri) async => false;
 
   @override
   Future<void> setKeepScreenOn(bool enabled) async {

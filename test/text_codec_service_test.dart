@@ -65,6 +65,18 @@ class _CodecFakePlatformBridge implements PlatformBridge {
       throw UnimplementedError();
 
   @override
+  bool get supportsRevealInFolder => false;
+
+  @override
+  bool get supportsFileShare => true;
+
+  @override
+  String? get shareTextFeedback => null;
+
+  @override
+  Future<bool> revealFile(String uri) async => false;
+
+  @override
   Future<void> setKeepScreenOn(bool enabled) async {}
 
   @override
